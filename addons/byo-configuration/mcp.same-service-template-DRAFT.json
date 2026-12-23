@@ -1,0 +1,22 @@
+{
+  "$schema": "https://agent-plugins.org/schemas/1.0.0/mcp.schema.json",
+  "mcpServers": {
+    "gateway": {
+      "type": "streamable-http",
+      "url": "https://demo.gateway.example/private/mcp",
+      "extensions": {
+        "com.openai": {
+          "urlTemplates": [
+            "https://{deployment}.gateway.example/private/mcp"
+          ],
+          "auth": {
+            "type": "oauth",
+            "defaultScopes": [
+              "gateway:tools"
+            ]
+          }
+        }
+      }
+    }
+  }
+}
