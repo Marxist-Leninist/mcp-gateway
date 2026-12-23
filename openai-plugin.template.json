@@ -1,0 +1,23 @@
+{
+  "$schema": "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json",
+  "name": "mcp-gateway",
+  "version": "0.1.1",
+  "description": "Namespaced synthetic catalog lookup via reviewed MCP endpoints.",
+  "extensions": {
+    "com.openai": {
+      "interface": {
+        "displayName": "MCP Gateway",
+        "shortDescription": "Reviewed MCP catalog lookup",
+        "longDescription": "A locally tested synthetic demonstration of clearly namespaced, read-only MCP catalog lookup. The fixed public hosted version is not yet deployed.",
+        "category": "Developer Tools",
+        "capabilities": [
+          "Interactive"
+        ],
+        "defaultPrompt": [
+          "Look up a synthetic catalog item.",
+          "Show which synthetic catalog contains an item."
+        ]
+      }
+    }
+  }
+}

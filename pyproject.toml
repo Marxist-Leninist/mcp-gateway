@@ -1,0 +1,20 @@
+[build-system]
+requires = ["setuptools>=69"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "mcp-gateway-local"
+version = "0.1.1"
+description = "Explicitly configured MCP tool federation with pinned contracts"
+requires-python = ">=3.11"
+dependencies = ["mcp==1.29.0", "httpx>=0.28,<1", "jsonschema>=4.23,<5", "certifi>=2024.8.30"]
+
+[project.optional-dependencies]
+test = ["uvicorn>=0.32,<1", "starlette>=0.40,<1"]
+
+[project.scripts]
+mcp-gateway = "gateway:main"
+mcp-gateway-demo = "public_demo:main"
+
+[tool.setuptools]
+py-modules = ["gateway", "public_demo", "sample_catalog"]
