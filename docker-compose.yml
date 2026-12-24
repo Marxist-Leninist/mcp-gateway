@@ -1,0 +1,17 @@
+services:
+  meta-mcp-gateway:
+    build: .
+    container_name: meta-mcp-gateway
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:8080:8080"
+    environment:
+      MCP_GATEWAY_PROFILE: "self-hosted-https"
+      MCP_GATEWAY_STATE_DIR: "/data"
+      # Set a strong random token in your local .env file before exposing behind HTTPS reverse proxy:
+      MCP_GATEWAY_AUTH_TOKEN: "${MCP_GATEWAY_AUTH_TOKEN:-}"
+    volumes:
+      - gateway_data:/data
+
+volumes:
+  gateway_data:

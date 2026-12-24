@@ -1,21 +1,35 @@
 {
   "$schema": "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json",
-  "name": "mcp-gateway",
-  "version": "0.1.1",
-  "description": "Namespaced synthetic catalog lookup via reviewed MCP endpoints.",
+  "name": "meta-mcp-gateway",
+  "version": "1.0.0",
+  "description": "Self-host-first Meta-MCP Gateway for dynamically connecting MCP servers, creating custom tools, and routing tool calls through one unified interface.",
   "extensions": {
     "com.openai": {
+      "mcpEndpointPlaceholder": "https://YOUR-GATEWAY-DOMAIN.example/mcp",
+      "profile": "store",
       "interface": {
-        "displayName": "MCP Gateway",
-        "shortDescription": "Reviewed MCP catalog lookup",
-        "longDescription": "A locally tested synthetic demonstration of clearly namespaced, read-only MCP catalog lookup. The fixed public hosted version is not yet deployed.",
+        "displayName": "Meta-MCP Gateway",
+        "shortDescription": "Dynamic MCP hub & custom tools",
+        "longDescription": "Connect external HTTPS MCP servers dynamically, discover and search their tools, create safe declarative template or HTTPS webhook custom tools, and invoke any registered tool through a unified call_tool meta-tool or direct namespaced calls. Self-host-first with dual local and store profiles.",
         "category": "Developer Tools",
         "capabilities": [
           "Interactive"
         ],
+        "tools": [
+          "add_server",
+          "remove_server",
+          "list_servers",
+          "refresh_servers",
+          "list_tools",
+          "call_tool",
+          "create_tool",
+          "delete_tool",
+          "list_custom_tools"
+        ],
         "defaultPrompt": [
-          "Look up a synthetic catalog item.",
-          "Show which synthetic catalog contains an item."
+          "List my connected MCP servers and available tools.",
+          "Add a remote HTTPS MCP server and discover its tools.",
+          "Create a custom declarative template tool and run it."
         ]
       }
     }

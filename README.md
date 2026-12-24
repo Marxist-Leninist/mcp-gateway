@@ -1,99 +1,76 @@
-# MCP Gateway
+# Meta-MCP Gateway (`experiments/meta-mcp-gateway-v1`)
 
-**Experimental local, single-user release (0.1.1).** Aggregate explicitly added MCP
-servers into one standard MCP tool catalog. Each connector is a named route;
-tools keep their original input/output schemas and reviewed annotations.
-Admin-defined connectors use native stdio or a fixed HTTPS Streamable HTTP URL.
+A **self-host-first Meta-MCP Gateway** in Python 3.11+ (`mcp==1.29.0`). Register other MCP servers dynamically over MCP, create your own custom tools, and invoke both read-only and read/write tools through one unified `call_tool` meta-tool (or direct `<server>__<tool>` / `custom__<name>` namespaced calls).
 
-This is a routing and interoperability tool, **not an approval workaround**. It
-cannot grant ChatGPT permissions, override a denial, emulate consent, or make
-a downstream tool trusted. The current release deliberately forwards only
-administrator-reviewed tools explicitly marked read-only AND non-destructive;
-even those may still need host approvals. Elicitation, remote task execution,
-OAuth delegation, resources and prompts are not yet supported. A downstream
-approval interaction that cannot be supported fails closed; no retries.
+## What Replaced / Extended `0.1.1`
+The original `0.1.1` implementation in `gateway.py` (kept intact for reference/regression) was a static, operator-only read-only proxy that blocked dynamic connector management, custom tools, unified dispatch, and non-read-only tools.
 
-## Local setup
+`meta_gateway.py` adds:
+- **Dynamic server management** exposed right over MCP and persisted atomically to disk: `add_server`, `remove_server`, `list_servers`, `refresh_servers`.
+- **Unified routing + direct namespacing**: `list_tools` (searchable/filterable), `call_tool` (supports read-only **and** read/write stateful tools — no artificial read-only lockout), plus direct `<prefix>__<tool>` and `custom__<name>` exposure on the MCP `list_tools` surface.
+- **Custom ("make your own") tools**: `create_tool`, `delete_tool`, `list_custom_tools`.
+- **Dual-profile architecture**:
+  - `local` (default): single-user stdio/HTTP operator profile supporting `stdio` & `streamable-http` downstream servers, and `template`, `webhook`, and `command` (local subprocess/script) custom tools.
+  - `store` (alias `self-hosted-https`): safe HTTPS Streamable HTTP profile aligned with OpenAI Store review — disables `stdio` and `command` execution, enforces HTTPS + SSRF protection (blocking loopback, RFC1918, link-local / cloud metadata IPs, userinfo, and fragments), isolates state per tenant/user, and exposes accurate MCP tool annotations.
 
-Python 3.11+; the tested SDK version is pinned in pyproject.toml.
-Use a clean environment:
+## Quickstart (Self-Host-First)
 
+### Option 1: Docker Compose (recommended for HTTPS self-hosting)
 ```sh
-python -m venv .venv
+docker compose up -d --build
+```
+The container runs `meta_gateway.py serve-http --profile self-hosted-https` on `127.0.0.1:8080` with persistent state in the `gateway_data` volume and a health check at `GET /healthz`. Place it behind your own TLS reverse proxy (Caddy, Nginx, Cloudflare Tunnel, etc.) to expose `https://YOUR-DOMAIN/mcp`.
+
+Set `MCP_GATEWAY_AUTH_TOKEN` in a local `.env` file to require `Authorization: Bearer <token>` on `/mcp`.
+
+### Option 2: Local Python (`local` profile, stdio)
+```sh
+python3 -m venv .venv
 . .venv/bin/activate
 pip install -e ".[test]"
-python -m unittest -v test_gateway test_https test_consent
+
+# Run over stdio for any local MCP client
+python3 meta_gateway.py serve --profile local --config ~/.mcp-gateway/meta.local.json
 ```
 
-A local operator prepares a config file:
-
-```json
-{"version":1,"profile":"private-local","connectors":[
- {"id":"catalog","transport":"streamable-http",
-  "url":"https://example.invalid/mcp","tools":[]}
-]}
-```
-
-Replace the placeholder with a verified endpoint under the operator's control.
-For a server that uses a dedicated downstream service credential, set
-`token_env` to the name of a distinct `MCP_GATEWAY_TOKEN_*` environment
-variable provisioned privately for that specific server. For an endpoint with a
-reviewed private certificate authority, an optional `ca_file` may identify an
-absolute local PEM CA bundle. This adds a trust root for that connector only;
-hostname and certificate validation remain enabled. Arbitrary CA settings cannot
-be specified in MCP calls. The gateway never sends an incoming host token
-downstream. Local stdio configs use `command` (absolute executable path) and
-`args` (array), chosen only by the trusted local operator. Only install/run
-known and trusted executables; they have the operating system privileges of
-the gateway user.
-
-Inspect the downstream catalog manually:
-
+### Option 3: Local Python (`store` / `self-hosted-https` profile, HTTP)
 ```sh
-mcp-gateway --config gateway.local.json inspect catalog
+python3 meta_gateway.py serve-http --profile self-hosted-https --host 127.0.0.1 --port 8080 --state-dir ./data
 ```
 
-Review the descriptor and server trust independently. Add selected tools by
-their exact original `name` and `sha256` fingerprint to `tools` in the
-connector config. Then configure a local MCP client to launch
-`mcp-gateway --config /absolute/path/gateway.local.json serve` over stdio.
-Restart after editing a configuration. Names such as `catalog__lookup`
-identify the exact origin. The gateway rechecks the approved fingerprint before
-every call; changed/removed tools are unavailable until reviewed again.
+## Tools Exposed
 
-Do not commit local config or credentials. The stdio client and its gateway
-process act as a single principal under local OS authorization. Do not expose
-this process over an unauthenticated HTTP tunnel or share it with another
-principal. See SECURITY.md.
+| Tool | Purpose | Annotations (`readOnly` / `destructive` / `openWorld`) |
+| --- | --- | --- |
+| `add_server` | Register a downstream MCP server (`stdio` or `streamable-http`), persist it, connect, and discover tools | `false` / `false` / `true` |
+| `remove_server` | Disconnect and remove a registered server | `false` / `true` / `false` |
+| `list_servers` | Show registered servers, transport, status, and tool counts | `true` / `false` / `false` |
+| `refresh_servers` | Re-discover tools from all or one registered server | `false` / `false` / `true` |
+| `list_tools` | Search/list tools across all registered servers and custom tools | `true` / `false` / `false` |
+| `call_tool` | Unified meta-tool to invoke any downstream or custom tool (`server="custom"`) | `false` / `false` / `true` |
+| `create_tool` | Define a custom persisted tool (`template`, `webhook`, or local-only `command`) | `false` / `false` / `true` |
+| `delete_tool` | Delete a custom tool | `false` / `true` / `false` |
+| `list_custom_tools` | List custom user-defined tools | `true` / `false` / `false` |
 
-## Fixed public-demo profile
+In addition, every discovered downstream tool is exposed directly as `<prefix>__<tool>` and every custom tool as `custom__<name>`.
 
-Run `mcp-gateway-demo` (or `python public_demo.py`) as the local stdio MCP
-server. This separate entry point has no connector management, credential,
-URL, executable or arbitrary dispatcher options. It exposes exactly two
-read-only tools, `alpha__lookup` and `beta__lookup`, populated by two child
-MCP servers containing fixed synthetic data. Try the item apple in alpha,
-orange in beta, or an absent item. Public hosting is not implemented.
+## Security Notes
+- **Never commit secrets or local configs** (`*.local.json`, `.env`). Use `token_env` to reference environment variables for downstream Bearer tokens.
+- **`local` profile is single-user only**: it allows launching arbitrary `stdio` servers and `command` custom tools with your OS privileges. Do not expose `local` profile to untrusted callers or public networks.
+- **`store` / `self-hosted-https` profile** disables `stdio` and `command` handlers, enforces HTTPS + SSRF blocking, isolates per-tenant config files (`0600` in `0700` dir), and supports optional `--allowed-hosts` outbound allowlisting.
+- For OpenAI ChatGPT App / MCP Store submission gates and checklist, see [OPENAI_STORE_READINESS.md](OPENAI_STORE_READINESS.md).
 
-The isolated HTTPS test suite starts a temporary loopback-only listener and
-generates a new test certificate and synthetic credentials. It does not use
-external endpoints or production secrets. OpenSSL must be installed to run it.
+## Optional Managed Hosting (paid via cryptocurrency fee)
+Free self-hosting is the default. An optional managed hosted tier (paid via cryptocurrency fee) may be offered separately through:
 
-## Scope and status
+- Contact / billing URL: `<CONTACT_OR_BILLING_URL_PLACEHOLDER>`
 
-* Standard MCP list/call with no free-form remote execution or generic
-  dispatch tool.
-* Operator-side configuration, not model-callable connector management.
-* Scoped, dedicated HTTPS credentials; no token passthrough or redirects.
-* Schema/annotation fingerprint pinning and independent request validation.
-* Fail-closed unsupported/changed contracts; bounded catalogs/requests,
-  concurrency and timeouts; no tool-call retries.
-* Demo uses synthetic data only. Synthetic TLS loopback tests cover the HTTPS client. No live private service or production
-  deployment is included.
-* A future public ChatGPT app must use a separate fixed reviewed catalog,
-  verified HTTPS and suitable OAuth per-user authorization, and pass the
-  actual OpenAI review process. GitHub publication alone is not submission.
+Crypto payment/billing is intentionally kept **completely decoupled** from this MCP gateway codebase and the OpenAI Store review endpoint (no wallets, prices, or payment processors are hardcoded here).
 
-References: [MCP specification](https://modelcontextprotocol.io/specification/2025-06-18),
-[MCP security](https://modelcontextprotocol.io/docs/2026-07-28/tutorials/security/security_best_practices),
-[Python SDK](https://github.com/modelcontextprotocol/python-sdk).
+## Tests
+```sh
+python3 -m unittest -v test_meta_gateway
+```
+Covers full `local` lifecycle (dynamic add/list/refresh/call_tool/direct namespaced stateful read+write calls/custom template & command tools/config persistence across restart/remove_server/error handling) and `store` profile guarantees (SSRF blocking, no subprocess/exec, per-tenant isolation, accurate tool annotations, `/healthz` + auth gate).
+
+Legacy `0.1.1` files (`gateway.py`, `public_demo.py`, `demo_server.py`, `sample_catalog.py`, `test_gateway.py`, `test_https.py`, `test_consent.py`) remain untouched for backward compatibility.

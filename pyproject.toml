@@ -4,17 +4,18 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "mcp-gateway-local"
-version = "0.1.1"
-description = "Explicitly configured MCP tool federation with pinned contracts"
+version = "1.0.0"
+description = "Self-host-first Meta-MCP Gateway with dynamic server registration, custom tools, unified routing, and dual local/store profiles"
 requires-python = ">=3.11"
-dependencies = ["mcp==1.29.0", "httpx>=0.28,<1", "jsonschema>=4.23,<5", "certifi>=2024.8.30"]
+dependencies = ["mcp==1.29.0", "httpx>=0.28,<1", "jsonschema>=4.23,<5", "certifi>=2024.8.30", "uvicorn>=0.32,<1", "starlette>=0.40,<1"]
 
 [project.optional-dependencies]
 test = ["uvicorn>=0.32,<1", "starlette>=0.40,<1"]
 
 [project.scripts]
+meta-gateway = "meta_gateway:main"
 mcp-gateway = "gateway:main"
 mcp-gateway-demo = "public_demo:main"
 
 [tool.setuptools]
-py-modules = ["gateway", "public_demo", "sample_catalog"]
+py-modules = ["meta_gateway", "gateway", "public_demo", "sample_catalog"]
