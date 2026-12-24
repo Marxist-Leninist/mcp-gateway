@@ -18,6 +18,7 @@ import html
 import json
 import os
 import secrets
+import threading
 import time
 from dataclasses import dataclass
 from pathlib import Path
@@ -49,6 +50,11 @@ def verify_password(password: str, encoded: str) -> bool:
         return False
     actual = hashlib.pbkdf2_hmac("sha256", password.encode("utf-8"), salt, iterations)
     return hmac.compare_digest(actual, expected)
+
+
+def _token_digest(secret_value: str) -> str:
+    """Return hex SHA-256 digest so high-entropy OAuth secrets are never stored in plaintext."""
+    return hashlib.sha256(secret_value.encode("utf-8")).hexdigest()
 
 
 def compute_pkce_s256(code_verifier: str) -> str:
@@ -93,6 +99,8 @@ class BuiltinOAuth21Server:
         signing_secret: str | None = None,
         users: dict[str, str] | None = None,
         users_file: Path | None = None,
+        state_file: Path | None = None,
+        max_clients: int = 500,
         access_token_ttl: int = 3600,
         refresh_token_ttl: int = 86400 * 30,
         code_ttl: int = 300,
@@ -126,10 +134,77 @@ class BuiltinOAuth21Server:
                     if isinstance(k, str) and isinstance(v, str):
                         self._users[k] = v
 
+        self._state_file: Path | None = Path(state_file) if state_file is not None else None
+        self._max_clients = max(1, int(max_clients))
+        self._state_lock = threading.Lock()
         self._clients: dict[str, dict[str, Any]] = {}
         self._csrf_tokens: dict[str, float] = {}
         self._auth_codes: dict[str, dict[str, Any]] = {}
         self._refresh_tokens: dict[str, dict[str, Any]] = {}
+        self._load_state()
+
+    def _load_state(self) -> None:
+        if not self._state_file or not self._state_file.exists():
+            return
+        try:
+            raw = json.loads(self._state_file.read_text(encoding="utf-8"))
+        except Exception:
+            return
+        if not isinstance(raw, dict):
+            return
+        now = time.time()
+        clients = raw.get("clients", {})
+        if isinstance(clients, dict):
+            for cid, rec in clients.items():
+                if isinstance(cid, str) and isinstance(rec, dict) and isinstance(rec.get("redirect_uris"), list):
+                    self._clients[cid] = dict(rec)
+        rts = raw.get("refresh_tokens", {})
+        if isinstance(rts, dict):
+            for digest, rec in rts.items():
+                if isinstance(digest, str) and isinstance(rec, dict) and float(rec.get("expires_at", 0)) > now:
+                    self._refresh_tokens[digest] = dict(rec)
+
+    def _save_state_locked(self) -> None:
+        if not self._state_file:
+            return
+        now = time.time()
+        self._refresh_tokens = {
+            k: v for k, v in self._refresh_tokens.items() if float(v.get("expires_at", 0)) > now
+        }
+        if len(self._clients) > self._max_clients:
+            ordered = sorted(
+                self._clients.items(),
+                key=lambda kv: int(kv[1].get("client_id_issued_at", 0)),
+            )
+            for cid, _ in ordered[: len(self._clients) - self._max_clients]:
+                self._clients.pop(cid, None)
+
+        self._state_file.parent.mkdir(parents=True, exist_ok=True)
+        payload = json.dumps(
+            {
+                "version": 1,
+                "clients": self._clients,
+                "refresh_tokens": self._refresh_tokens,
+            },
+            indent=2,
+            sort_keys=True,
+        ) + "\n"
+        tmp = self._state_file.parent / f".{self._state_file.name}.{secrets.token_hex(6)}.tmp"
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                fh.write(payload)
+                fh.flush()
+                os.fsync(fh.fileno())
+            os.chmod(tmp, 0o600)
+            os.replace(tmp, self._state_file)
+            os.chmod(self._state_file, 0o600)
+        except Exception:
+            try:
+                tmp.unlink(missing_ok=True)
+            except OSError:
+                pass
+            raise
 
     def protected_resource_metadata(self) -> dict[str, Any]:
         return {
@@ -177,11 +252,16 @@ class BuiltinOAuth21Server:
             "token_endpoint_auth_method": auth_method,
             "client_id_issued_at": int(time.time()),
         }
+        response_record = dict(record)
         if client_secret:
-            record["client_secret"] = client_secret
+            record["client_secret_sha256"] = _token_digest(client_secret)
             record["client_secret_expires_at"] = 0
-        self._clients[client_id] = record
-        return dict(record)
+            response_record["client_secret"] = client_secret
+            response_record["client_secret_expires_at"] = 0
+        with self._state_lock:
+            self._clients[client_id] = record
+            self._save_state_locked()
+        return response_record
 
     def validate_authorize_params(self, params: dict[str, str]) -> dict[str, str]:
         if params.get("response_type") != "code":
@@ -303,13 +383,16 @@ class BuiltinOAuth21Server:
         }
         access_token = jwt.encode(access_payload, self._signing_secret, algorithm="HS256")
         refresh_token = secrets.token_urlsafe(40)
-        self._refresh_tokens[refresh_token] = {
-            "subject": subject,
-            "client_id": client_id,
-            "scope": scope,
-            "resource": resource,
-            "expires_at": now + self.refresh_token_ttl,
-        }
+        rt_digest = _token_digest(refresh_token)
+        with self._state_lock:
+            self._refresh_tokens[rt_digest] = {
+                "subject": subject,
+                "client_id": client_id,
+                "scope": scope,
+                "resource": resource,
+                "expires_at": now + self.refresh_token_ttl,
+            }
+            self._save_state_locked()
         return {
             "access_token": access_token,
             "token_type": "Bearer",
@@ -326,7 +409,16 @@ class BuiltinOAuth21Server:
             raise OAuthError("invalid_client", "Unknown client_id", status_code=401)
         if client["token_endpoint_auth_method"] == "client_secret_post":
             provided_secret = form.get("client_secret", "")
-            if not hmac.compare_digest(provided_secret, client.get("client_secret", "")):
+            expected_sha = client.get("client_secret_sha256")
+            if expected_sha:
+                ok_secret = bool(provided_secret) and hmac.compare_digest(
+                    _token_digest(provided_secret), expected_sha
+                )
+            else:
+                ok_secret = bool(provided_secret) and hmac.compare_digest(
+                    provided_secret, client.get("client_secret", "")
+                )
+            if not ok_secret:
                 raise OAuthError("invalid_client", "Invalid client_secret", status_code=401)
 
         if grant_type == "authorization_code":
@@ -352,7 +444,11 @@ class BuiltinOAuth21Server:
 
         if grant_type == "refresh_token":
             rt = form.get("refresh_token", "")
-            rec = self._refresh_tokens.pop(rt, None)
+            rt_digest = _token_digest(rt) if rt else ""
+            with self._state_lock:
+                rec = self._refresh_tokens.pop(rt_digest, None)
+                if rec is not None:
+                    self._save_state_locked()
             if not rec or rec["expires_at"] < time.time():
                 raise OAuthError("invalid_grant", "Refresh token is invalid or expired")
             if rec["client_id"] != client_id:

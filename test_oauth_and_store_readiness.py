@@ -500,6 +500,163 @@ class TestOAuth21AndTenantIsolation(unittest.TestCase):
                 else:
                     os.environ["MCP_GATEWAY_USERS_FILE"] = old_users
 
+    def test_oauth_clients_and_refresh_tokens_persist_across_restart_hashed(self):
+        import os
+        import stat
+        with tempfile.TemporaryDirectory() as tmp:
+            state_dir = Path(tmp) / "state"
+            users_file = Path(tmp) / "users.json"
+            users_file.write_text(json.dumps({"alice": hash_password("alice-pass")}), encoding="utf-8")
+            old_secret = os.environ.get("MCP_GATEWAY_OAUTH_SIGNING_SECRET")
+            old_users = os.environ.get("MCP_GATEWAY_USERS_FILE")
+            os.environ["MCP_GATEWAY_OAUTH_SIGNING_SECRET"] = "restart-persist-signing-secret-0123456789abcdef"
+            os.environ["MCP_GATEWAY_USERS_FILE"] = str(users_file)
+            try:
+                redir = "https://chatgpt.com/connector_platform_oauth_redirect"
+                app1 = create_http_app(
+                    profile="store",
+                    state_dir=state_dir,
+                    public_base_url="https://meta-mcp.example.test",
+                    oauth_mode="builtin",
+                )
+                with TestClient(app1) as c1:
+                    r_pub = c1.post("/oauth/register", json={"client_name": "RestartPub", "redirect_uris": [redir]})
+                    self.assertIn(r_pub.status_code, (200, 201))
+                    pub_cid = r_pub.json()["client_id"]
+
+                    r_conf = c1.post(
+                        "/oauth/register",
+                        json={
+                            "client_name": "RestartConf",
+                            "redirect_uris": [redir],
+                            "token_endpoint_auth_method": "client_secret_post",
+                        },
+                    )
+                    self.assertIn(r_conf.status_code, (200, 201))
+                    conf_cid = r_conf.json()["client_id"]
+                    conf_secret = r_conf.json()["client_secret"]
+
+                    toks1 = self._do_pkce_login(
+                        c1,
+                        client_id=pub_cid,
+                        redirect_uri=redir,
+                        username="alice",
+                        password="alice-pass",
+                        verifier="restart-persist-pkce-verifier-0123456789abcdef",
+                    )
+                    rt1 = toks1["refresh_token"]
+
+                state_file = state_dir / "oauth_state.json"
+                self.assertTrue(state_file.exists())
+                self.assertEqual(stat.S_IMODE(state_file.stat().st_mode), 0o600)
+                raw_disk = state_file.read_text(encoding="utf-8")
+                self.assertNotIn(rt1, raw_disk, "Plaintext refresh token leaked to disk!")
+                self.assertNotIn(conf_secret, raw_disk, "Plaintext client_secret leaked to disk!")
+                self.assertIn(pub_cid, raw_disk)
+                self.assertIn(conf_cid, raw_disk)
+
+                app2 = create_http_app(
+                    profile="store",
+                    state_dir=state_dir,
+                    public_base_url="https://meta-mcp.example.test",
+                    oauth_mode="builtin",
+                )
+                with TestClient(app2) as c2:
+                    r_ref = c2.post(
+                        "/oauth/token",
+                        data={"grant_type": "refresh_token", "client_id": pub_cid, "refresh_token": rt1},
+                    )
+                    self.assertEqual(r_ref.status_code, 200, r_ref.text)
+                    toks2 = r_ref.json()
+                    self.assertNotEqual(toks2["refresh_token"], rt1)
+
+                    r_ref_old = c2.post(
+                        "/oauth/token",
+                        data={"grant_type": "refresh_token", "client_id": pub_cid, "refresh_token": rt1},
+                    )
+                    self.assertEqual(r_ref_old.status_code, 400)
+
+                    r_mcp = _mcp_post(
+                        c2,
+                        {"jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {}},
+                        token=toks2["access_token"],
+                    )
+                    self.assertEqual(r_mcp.status_code, 200)
+                    self.assertIn("result", _extract_mcp_json(r_mcp))
+
+                    r_bad_sec = c2.post(
+                        "/oauth/token",
+                        data={
+                            "grant_type": "refresh_token",
+                            "client_id": conf_cid,
+                            "client_secret": "wrong-secret",
+                            "refresh_token": "anything",
+                        },
+                    )
+                    self.assertEqual(r_bad_sec.status_code, 401)
+                    r_ok_sec = c2.post(
+                        "/oauth/token",
+                        data={
+                            "grant_type": "refresh_token",
+                            "client_id": conf_cid,
+                            "client_secret": conf_secret,
+                            "refresh_token": "nonexistent-rt",
+                        },
+                    )
+                    self.assertEqual(r_ok_sec.status_code, 400)
+
+                app3 = create_http_app(
+                    profile="store",
+                    state_dir=state_dir,
+                    public_base_url="https://meta-mcp.example.test",
+                    oauth_mode="builtin",
+                )
+                with TestClient(app3) as c3:
+                    self.assertEqual(
+                        c3.post(
+                            "/oauth/token",
+                            data={"grant_type": "refresh_token", "client_id": pub_cid, "refresh_token": rt1},
+                        ).status_code,
+                        400,
+                    )
+                    self.assertEqual(
+                        c3.post(
+                            "/oauth/token",
+                            data={"grant_type": "refresh_token", "client_id": pub_cid, "refresh_token": toks2["refresh_token"]},
+                        ).status_code,
+                        200,
+                    )
+            finally:
+                if old_secret is None:
+                    os.environ.pop("MCP_GATEWAY_OAUTH_SIGNING_SECRET", None)
+                else:
+                    os.environ["MCP_GATEWAY_OAUTH_SIGNING_SECRET"] = old_secret
+                if old_users is None:
+                    os.environ.pop("MCP_GATEWAY_USERS_FILE", None)
+                else:
+                    os.environ["MCP_GATEWAY_USERS_FILE"] = old_users
+
+    def test_oauth_client_cap_evicts_oldest(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            sf = Path(tmp) / "oauth_state.json"
+            srv = BuiltinOAuth21Server(
+                public_base_url="https://meta-mcp.example.test",
+                signing_secret="cap-test-secret-0123456789abcdef",
+                state_file=sf,
+                max_clients=3,
+            )
+            ids = []
+            for i in range(5):
+                rec = srv.register_client({"client_name": f"c{i}", "redirect_uris": ["https://chatgpt.com/cb"]})
+                srv._clients[rec["client_id"]]["client_id_issued_at"] = 1000 + i
+                ids.append(rec["client_id"])
+            with srv._state_lock:
+                srv._save_state_locked()
+            self.assertEqual(len(srv._clients), 3)
+            self.assertNotIn(ids[0], srv._clients)
+            self.assertNotIn(ids[1], srv._clients)
+            self.assertIn(ids[4], srv._clients)
+
 
 class TestSyntheticDownstreamAndManifest(unittest.TestCase):
     def test_synthetic_downstream_server(self):

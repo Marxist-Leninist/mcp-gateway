@@ -1132,9 +1132,12 @@ def create_http_app(
     active_oauth = oauth_server
     if active_oauth is None and mode == "builtin":
         users_file_env = os.environ.get("MCP_GATEWAY_USERS_FILE", "").strip()
+        oauth_state_env = os.environ.get("MCP_GATEWAY_OAUTH_STATE_FILE", "").strip()
+        oauth_state_path = Path(oauth_state_env) if oauth_state_env else (base_state / "oauth_state.json")
         active_oauth = BuiltinOAuth21Server(
             public_base_url=pub_url,
             users_file=Path(users_file_env) if users_file_env else None,
+            state_file=oauth_state_path,
         )
     elif active_oauth is None and mode == "external":
         issuer = os.environ.get("MCP_GATEWAY_OAUTH_ISSUER", "").strip()
