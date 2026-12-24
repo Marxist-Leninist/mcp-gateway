@@ -403,6 +403,103 @@ class TestOAuth21AndTenantIsolation(unittest.TestCase):
                 tool_names = {t["name"] for t in body["result"]["tools"]}
                 self.assertIn("add_server", tool_names)
 
+    def test_http_direct_namespaced_custom_tool_and_unknown_tool(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            users_file = Path(tmp) / "users.json"
+            users_file.write_text(json.dumps({"alice": hash_password("alice-pass")}), encoding="utf-8")
+            import os
+            old_secret = os.environ.get("MCP_GATEWAY_OAUTH_SIGNING_SECRET")
+            old_users = os.environ.get("MCP_GATEWAY_USERS_FILE")
+            os.environ["MCP_GATEWAY_OAUTH_SIGNING_SECRET"] = "test-direct-dispatch-secret-0123456789abcdef"
+            os.environ["MCP_GATEWAY_USERS_FILE"] = str(users_file)
+            try:
+                app = create_http_app(
+                    profile="store",
+                    state_dir=Path(tmp) / "state",
+                    public_base_url="https://meta-mcp.example.test",
+                    oauth_mode="builtin",
+                )
+                with TestClient(app) as client:
+                    redir = "https://chatgpt.com/connector_platform_oauth_redirect"
+                    reg = client.post("/oauth/register", json={"client_name": "DirectTest", "redirect_uris": [redir]})
+                    self.assertIn(reg.status_code, (200, 201))
+                    cid = reg.json()["client_id"]
+                    tok = self._do_pkce_login(
+                        client,
+                        client_id=cid,
+                        redirect_uri=redir,
+                        username="alice",
+                        password="alice-pass",
+                        verifier="direct-namespaced-verifier-0123456789abcdef",
+                    )["access_token"]
+
+                    r_create = _mcp_post(
+                        client,
+                        {
+                            "jsonrpc": "2.0",
+                            "id": 1,
+                            "method": "tools/call",
+                            "params": {
+                                "name": "create_tool",
+                                "arguments": {
+                                    "name": "hi",
+                                    "description": "Direct custom greeting",
+                                    "handler_type": "template",
+                                    "template": "Hi {{name}}!",
+                                    "input_schema": {
+                                        "type": "object",
+                                        "properties": {"name": {"type": "string"}},
+                                        "required": ["name"],
+                                    },
+                                },
+                            },
+                        },
+                        token=tok,
+                    )
+                    self.assertEqual(r_create.status_code, 200)
+                    self.assertFalse(_extract_mcp_json(r_create)["result"]["isError"])
+
+                    # Direct namespaced call custom__hi must succeed over HTTP /mcp
+                    r_direct = _mcp_post(
+                        client,
+                        {
+                            "jsonrpc": "2.0",
+                            "id": 2,
+                            "method": "tools/call",
+                            "params": {"name": "custom__hi", "arguments": {"name": "Scott"}},
+                        },
+                        token=tok,
+                    )
+                    self.assertEqual(r_direct.status_code, 200)
+                    d_res = _extract_mcp_json(r_direct)["result"]
+                    self.assertFalse(d_res["isError"], d_res)
+                    self.assertIn("Hi Scott!", d_res["content"][0]["text"])
+
+                    # Unknown non-namespaced tool must return clean error
+                    r_unk = _mcp_post(
+                        client,
+                        {
+                            "jsonrpc": "2.0",
+                            "id": 3,
+                            "method": "tools/call",
+                            "params": {"name": "no_such_tool", "arguments": {}},
+                        },
+                        token=tok,
+                    )
+                    self.assertEqual(r_unk.status_code, 200)
+                    u_res = _extract_mcp_json(r_unk)["result"]
+                    self.assertTrue(u_res["isError"])
+                    self.assertIn("Unknown tool", u_res["content"][0]["text"])
+            finally:
+                if old_secret is None:
+                    os.environ.pop("MCP_GATEWAY_OAUTH_SIGNING_SECRET", None)
+                else:
+                    os.environ["MCP_GATEWAY_OAUTH_SIGNING_SECRET"] = old_secret
+                if old_users is None:
+                    os.environ.pop("MCP_GATEWAY_USERS_FILE", None)
+                else:
+                    os.environ["MCP_GATEWAY_USERS_FILE"] = old_users
+
 
 class TestSyntheticDownstreamAndManifest(unittest.TestCase):
     def test_synthetic_downstream_server(self):

@@ -1291,11 +1291,14 @@ def create_http_app(
                     content=[types.TextContent(type="text", text=json.dumps({"custom_tools": res, "count": len(res)}, indent=2))],
                     isError=False,
                 )
-            res = await gw.invoke_tool(tool=name, arguments=args)
-            return types.CallToolResult(
-                content=[types.TextContent(type="text", text=json.dumps(res, indent=2))],
-                isError=bool(res.get("isError", False)),
-            )
+            if "__" in name:
+                prefix, target_tool = name.split("__", 1)
+                res = await gw.invoke_tool(server=prefix, tool=target_tool, arguments=args)
+                return types.CallToolResult(
+                    content=[types.TextContent(type="text", text=json.dumps(res, indent=2, ensure_ascii=False))],
+                    isError=bool(isinstance(res, dict) and res.get("isError", False)),
+                )
+            raise GatewayError(f"Unknown tool '{name}'")
         except Exception as exc:
             return types.CallToolResult(
                 content=[types.TextContent(type="text", text=json.dumps({"error": str(exc)}, indent=2))],
