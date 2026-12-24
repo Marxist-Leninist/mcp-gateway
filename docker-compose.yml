@@ -6,12 +6,28 @@ services:
     ports:
       - "127.0.0.1:8080:8080"
     environment:
-      MCP_GATEWAY_PROFILE: "self-hosted-https"
+      MCP_GATEWAY_PROFILE: "${MCP_GATEWAY_PROFILE:-self-hosted-https}"
       MCP_GATEWAY_STATE_DIR: "/data"
-      # Set a strong random token in your local .env file before exposing behind HTTPS reverse proxy:
+      # Optional static bearer token (when OAuth mode is 'none'):
       MCP_GATEWAY_AUTH_TOKEN: "${MCP_GATEWAY_AUTH_TOKEN:-}"
+      # Optional OAuth 2.1 + PKCE ('none', 'builtin', or 'external'):
+      MCP_GATEWAY_OAUTH_MODE: "${MCP_GATEWAY_OAUTH_MODE:-none}"
+      MCP_GATEWAY_PUBLIC_BASE_URL: "${MCP_GATEWAY_PUBLIC_BASE_URL:-}"
+      MCP_GATEWAY_OAUTH_SIGNING_SECRET: "${MCP_GATEWAY_OAUTH_SIGNING_SECRET:-}"
+      MCP_GATEWAY_USERS_FILE: "${MCP_GATEWAY_USERS_FILE:-}"
+      MCP_GATEWAY_PUBLISHER_NAME: "${MCP_GATEWAY_PUBLISHER_NAME:-OpenTransformers / Silicon Goddess}"
+      MCP_GATEWAY_SUPPORT_EMAIL: "${MCP_GATEWAY_SUPPORT_EMAIL:-blingsco@gmail.com}"
     volumes:
       - gateway_data:/data
+
+  synthetic-downstream:
+    build: .
+    container_name: meta-mcp-synthetic-downstream
+    profiles: ["review-demo"]
+    restart: unless-stopped
+    command: ["python", "synthetic_downstream_server.py", "--host", "0.0.0.0", "--port", "8091"]
+    ports:
+      - "127.0.0.1:8091:8091"
 
 volumes:
   gateway_data:

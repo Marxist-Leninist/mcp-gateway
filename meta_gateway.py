@@ -1080,57 +1080,398 @@ class MetaGateway:
 
 
 # ----------------------------------------------------------------------
-# Hosted / Self-Hosted Streamable HTTP App
+# Hosted / Self-Hosted Streamable HTTP App (OAuth 2.1 + Per-Tenant Isolation)
 # ----------------------------------------------------------------------
+def _render_legal_page(title: str, body_html: str, publisher_name: str, support_email: str) -> str:
+    import html as _html
+
+    return f"""<!doctype html>
+<html lang="en">
+<head><meta charset="utf-8"><title>{_html.escape(title)} — Meta-MCP Gateway</title></head>
+<body style="font-family:system-ui,sans-serif;max-width:740px;margin:40px auto;padding:0 16px;line-height:1.55;">
+  <h1>{_html.escape(title)}</h1>
+  {body_html}
+  <hr style="margin:32px 0;border:none;border-top:1px solid #e5e7eb;">
+  <p style="color:#4b5563;font-size:0.9rem;">
+    Publisher: {_html.escape(publisher_name)} &middot; Support: <a href="mailto:{_html.escape(support_email)}">{_html.escape(support_email)}</a>
+  </p>
+</body>
+</html>"""
+
+
 def create_http_app(
     *,
     profile: str = "store",
     state_dir: Path | None = None,
     allowed_hosts: set[str] | None = None,
     auth_token_env: str | None = "MCP_GATEWAY_AUTH_TOKEN",
+    public_base_url: str | None = None,
+    oauth_mode: str | None = None,
+    oauth_server: Any | None = None,
+    publisher_name: str | None = None,
+    support_email: str | None = None,
 ):
-    """Build a Starlette ASGI app exposing /healthz and tenant-aware /mcp."""
+    """Build a Starlette ASGI app exposing /healthz, legal pages, OAuth 2.1, and per-tenant /mcp."""
+    import contextvars
     from mcp.server.streamable_http_manager import StreamableHTTPSessionManager
     from starlette.applications import Starlette
-    from starlette.responses import JSONResponse
+    from starlette.requests import Request
+    from starlette.responses import HTMLResponse, JSONResponse, RedirectResponse
     from starlette.routing import Route
+
+    from oauth_pkce import BuiltinOAuth21Server, ExternalOAuth21Validator, OAuthError
 
     norm_profile = normalize_profile(profile)
     base_state = Path(state_dir) if state_dir is not None else Path("./data")
     expected_token = os.environ.get(auth_token_env) if auth_token_env else None
+    pub_url = (public_base_url or os.environ.get("MCP_GATEWAY_PUBLIC_BASE_URL") or "http://127.0.0.1:8080").rstrip("/")
+    mode = (oauth_mode or os.environ.get("MCP_GATEWAY_OAUTH_MODE") or "none").strip().lower()
+    pub_name = publisher_name or os.environ.get("MCP_GATEWAY_PUBLISHER_NAME") or "OpenTransformers / Silicon Goddess"
+    sup_email = support_email or os.environ.get("MCP_GATEWAY_SUPPORT_EMAIL") or "blingsco@gmail.com"
 
-    gw_default = MetaGateway(
-        profile=norm_profile,
-        state_dir=base_state,
-        tenant_id="default",
-        allowed_hosts=allowed_hosts,
+    active_oauth = oauth_server
+    if active_oauth is None and mode == "builtin":
+        users_file_env = os.environ.get("MCP_GATEWAY_USERS_FILE", "").strip()
+        active_oauth = BuiltinOAuth21Server(
+            public_base_url=pub_url,
+            users_file=Path(users_file_env) if users_file_env else None,
+        )
+    elif active_oauth is None and mode == "external":
+        issuer = os.environ.get("MCP_GATEWAY_OAUTH_ISSUER", "").strip()
+        if not issuer:
+            raise GatewayError("MCP_GATEWAY_OAUTH_ISSUER is required when oauth_mode='external'")
+        active_oauth = ExternalOAuth21Validator(
+            public_base_url=pub_url,
+            issuer=issuer,
+            jwks_url=os.environ.get("MCP_GATEWAY_OAUTH_JWKS_URL") or None,
+            introspection_url=os.environ.get("MCP_GATEWAY_OAUTH_INTROSPECTION_URL") or None,
+            introspection_client_id=os.environ.get("MCP_GATEWAY_OAUTH_INTROSPECTION_CLIENT_ID") or None,
+            introspection_client_secret=os.environ.get("MCP_GATEWAY_OAUTH_INTROSPECTION_CLIENT_SECRET") or None,
+        )
+
+    current_tenant_var: contextvars.ContextVar[str] = contextvars.ContextVar(
+        "meta_gateway_tenant_id", default="default"
     )
-    mcp_server = gw_default.build_mcp_server()
-    session_manager = StreamableHTTPSessionManager(app=mcp_server, stateless=True)
+    tenant_lock = asyncio.Lock()
+    tenant_gateways: dict[str, MetaGateway] = {}
+
+    async def _get_tenant_gateway(tenant_id: str) -> MetaGateway:
+        async with tenant_lock:
+            gw = tenant_gateways.get(tenant_id)
+            if gw is None:
+                gw = MetaGateway(
+                    profile=norm_profile,
+                    state_dir=base_state,
+                    tenant_id=tenant_id,
+                    allowed_hosts=allowed_hosts,
+                )
+                await gw.refresh_servers()
+                tenant_gateways[tenant_id] = gw
+            return gw
+
+    # Build a single tenant-aware MCP Server delegating each request to the
+    # verified tenant's isolated MetaGateway via contextvars.
+    router_server = Server("meta-mcp-gateway")
+
+    @router_server.list_tools()
+    async def _tenant_list_tools() -> list[types.Tool]:
+        gw = await _get_tenant_gateway(current_tenant_var.get())
+        tools = list(gw._meta_tools())
+        for sid in sorted(gw.servers):
+            prefix = gw.servers[sid].get("prefix", sid)
+            rt = gw.runtime.get(sid)
+            if not rt:
+                continue
+            for tname in sorted(rt.tools):
+                t = rt.tools[tname]
+                tools.append(
+                    types.Tool(
+                        name=f"{prefix}__{tname}",
+                        description=f"[{sid}] {t.description or ''}".strip(),
+                        inputSchema=t.inputSchema,
+                        annotations=t.annotations,
+                    )
+                )
+        for tname in sorted(gw.custom_tools):
+            d = gw.custom_tools[tname]
+            tools.append(
+                types.Tool(
+                    name=f"custom__{tname}",
+                    description=f"[custom/{d['handler_type']}] {d['description']}",
+                    inputSchema=d["input_schema"],
+                    annotations=types.ToolAnnotations(
+                        readOnlyHint=d["handler_type"] == "template",
+                        destructiveHint=False,
+                        openWorldHint=d["handler_type"] == "webhook",
+                    ),
+                )
+            )
+        return tools
+
+    @router_server.call_tool()
+    async def _tenant_call_tool(name: str, arguments: dict[str, Any] | None) -> types.CallToolResult:
+        gw = await _get_tenant_gateway(current_tenant_var.get())
+        args = arguments or {}
+        try:
+            if name == "add_server":
+                res = await gw.add_server(
+                    server_id=args["id"],
+                    transport=args["transport"],
+                    prefix=args.get("prefix"),
+                    command=args.get("command"),
+                    args=args.get("args"),
+                    env=args.get("env"),
+                    url=args.get("url"),
+                    headers=args.get("headers"),
+                )
+                return types.CallToolResult(
+                    content=[types.TextContent(type="text", text=json.dumps(res, indent=2))],
+                    isError=False,
+                )
+            if name == "remove_server":
+                res = await gw.remove_server(args["id"])
+                return types.CallToolResult(
+                    content=[types.TextContent(type="text", text=json.dumps(res, indent=2))],
+                    isError=False,
+                )
+            if name == "list_servers":
+                res = await gw.list_servers()
+                return types.CallToolResult(
+                    content=[types.TextContent(type="text", text=json.dumps({"servers": res, "count": len(res)}, indent=2))],
+                    isError=False,
+                )
+            if name == "refresh_servers":
+                res = await gw.refresh_servers(args.get("id"))
+                return types.CallToolResult(
+                    content=[types.TextContent(type="text", text=json.dumps({"refreshed": res}, indent=2))],
+                    isError=False,
+                )
+            if name == "list_tools":
+                res = await gw.list_all_tools(server=args.get("server"), query=args.get("query"))
+                return types.CallToolResult(
+                    content=[types.TextContent(type="text", text=json.dumps({"tools": res, "count": len(res)}, indent=2))],
+                    isError=False,
+                )
+            if name == "call_tool":
+                res = await gw.invoke_tool(
+                    tool=args["tool"],
+                    arguments=args.get("arguments"),
+                    server=args.get("server"),
+                )
+                return types.CallToolResult(
+                    content=[types.TextContent(type="text", text=json.dumps(res, indent=2))],
+                    isError=bool(res.get("isError", False)),
+                )
+            if name == "create_tool":
+                res = await gw.create_tool(
+                    name=args["name"],
+                    description=args["description"],
+                    handler_type=args["handler_type"],
+                    input_schema=args.get("input_schema"),
+                    template=args.get("template"),
+                    url=args.get("url"),
+                    method=args.get("method", "POST"),
+                    headers=args.get("headers"),
+                    command=args.get("command"),
+                    args=args.get("args"),
+                )
+                return types.CallToolResult(
+                    content=[types.TextContent(type="text", text=json.dumps(res, indent=2))],
+                    isError=False,
+                )
+            if name == "delete_tool":
+                res = await gw.delete_tool(args["name"])
+                return types.CallToolResult(
+                    content=[types.TextContent(type="text", text=json.dumps(res, indent=2))],
+                    isError=False,
+                )
+            if name == "list_custom_tools":
+                res = await gw.list_custom_tools()
+                return types.CallToolResult(
+                    content=[types.TextContent(type="text", text=json.dumps({"custom_tools": res, "count": len(res)}, indent=2))],
+                    isError=False,
+                )
+            res = await gw.invoke_tool(tool=name, arguments=args)
+            return types.CallToolResult(
+                content=[types.TextContent(type="text", text=json.dumps(res, indent=2))],
+                isError=bool(res.get("isError", False)),
+            )
+        except Exception as exc:
+            return types.CallToolResult(
+                content=[types.TextContent(type="text", text=json.dumps({"error": str(exc)}, indent=2))],
+                isError=True,
+            )
+
+    session_manager = StreamableHTTPSessionManager(app=router_server, stateless=True)
 
     async def healthz(_request):
-        return JSONResponse({"status": "ok", "version": VERSION, "profile": norm_profile})
+        return JSONResponse({
+            "status": "ok",
+            "version": VERSION,
+            "profile": norm_profile,
+            "oauth_mode": mode if active_oauth is not None else "none",
+        })
 
-    async def mcp_endpoint(request):
-        if expected_token:
-            auth_header = request.headers.get("authorization", "")
-            if auth_header != f"Bearer {expected_token}":
-                return JSONResponse({"error": "Unauthorized"}, status_code=401)
-        await session_manager.handle_request(request.scope, request.receive, request._send)
+    async def privacy_page(_request):
+        body = """
+        <p><strong>Meta-MCP Gateway</strong> is a self-host-first Model Context Protocol gateway.</p>
+        <ul>
+          <li><strong>Per-tenant isolation:</strong> Each authenticated user subject maps to an isolated configuration file (mode 0600) storing only the MCP server URLs and custom tool definitions that user explicitly registers.</li>
+          <li><strong>No data resale or training:</strong> Tool inputs and outputs are forwarded only to the downstream HTTPS MCP servers you explicitly register and are never sold or shared with third-party advertisers.</li>
+          <li><strong>Deletion:</strong> You may remove any registered server or custom tool at any time via <code>remove_server</code> / <code>delete_tool</code>, or request full tenant state deletion via the support email below.</li>
+        </ul>
+        """
+        return HTMLResponse(_render_legal_page("Privacy Policy", body, pub_name, sup_email))
+
+    async def terms_page(_request):
+        body = """
+        <p>By using Meta-MCP Gateway, you agree to connect only HTTPS MCP servers and webhook endpoints that you own or are authorized to access.</p>
+        <ul>
+          <li><strong>Self-host-first:</strong> The gateway source code is open for local or self-hosted HTTPS deployment under its repository license.</li>
+          <li><strong>Security boundaries:</strong> In <code>store</code> / <code>self-hosted-https</code> profile, local command execution and private-network (SSRF) targets are blocked.</li>
+          <li><strong>No warranty:</strong> The reference/review endpoint is provided on an as-is basis for evaluation and authorized use.</li>
+        </ul>
+        """
+        return HTMLResponse(_render_legal_page("Terms of Service", body, pub_name, sup_email))
+
+    async def support_page(_request):
+        body = """
+        <p>Need help deploying Meta-MCP Gateway or reviewing the OpenAI Store integration?</p>
+        <ul>
+          <li><strong>Documentation &amp; Source:</strong> <a href="https://github.com/Marxist-Leninist/mcp-gateway">github.com/Marxist-Leninist/mcp-gateway</a></li>
+          <li><strong>Health Check:</strong> <code>GET /healthz</code></li>
+          <li><strong>MCP Endpoint:</strong> <code>POST /mcp</code> (Streamable HTTP)</li>
+        </ul>
+        """
+        return HTMLResponse(_render_legal_page("Support", body, pub_name, sup_email))
+
+    async def oauth_protected_resource(_request):
+        if active_oauth is None:
+            return JSONResponse({"error": "OAuth is not enabled on this instance"}, status_code=404)
+        return JSONResponse(active_oauth.protected_resource_metadata())
+
+    async def oauth_authorization_server(_request):
+        if not isinstance(active_oauth, BuiltinOAuth21Server):
+            return JSONResponse({"error": "Built-in OAuth authorization server is not enabled"}, status_code=404)
+        return JSONResponse(active_oauth.authorization_server_metadata())
+
+    async def oauth_register(request):
+        if not isinstance(active_oauth, BuiltinOAuth21Server):
+            return JSONResponse({"error": "Dynamic client registration unavailable"}, status_code=404)
+        try:
+            payload = await request.json()
+            result = active_oauth.register_client(payload if isinstance(payload, dict) else {})
+            return JSONResponse(result, status_code=201)
+        except OAuthError as exc:
+            return JSONResponse({"error": exc.error, "error_description": exc.description}, status_code=exc.status_code)
+
+    async def oauth_authorize(request):
+        if not isinstance(active_oauth, BuiltinOAuth21Server):
+            return JSONResponse({"error": "Built-in OAuth authorization server is not enabled"}, status_code=404)
+        if request.method == "GET":
+            try:
+                validated = active_oauth.validate_authorize_params(dict(request.query_params))
+                return HTMLResponse(active_oauth.render_authorize_html(validated))
+            except OAuthError as exc:
+                return JSONResponse({"error": exc.error, "error_description": exc.description}, status_code=exc.status_code)
+        form_data = dict(await request.form())
+        form_str = {k: str(v) for k, v in form_data.items()}
+        try:
+            redirect_url = active_oauth.complete_authorization(form_str)
+            return RedirectResponse(url=redirect_url, status_code=302)
+        except OAuthError as exc:
+            if exc.error == "access_denied":
+                try:
+                    validated = active_oauth.validate_authorize_params(form_str)
+                    return HTMLResponse(
+                        active_oauth.render_authorize_html(validated, error_msg=exc.description),
+                        status_code=401,
+                    )
+                except OAuthError:
+                    pass
+            return JSONResponse({"error": exc.error, "error_description": exc.description}, status_code=exc.status_code)
+
+    async def oauth_token(request):
+        if not isinstance(active_oauth, BuiltinOAuth21Server):
+            return JSONResponse({"error": "Built-in OAuth token endpoint is not enabled"}, status_code=404)
+        ctype = request.headers.get("content-type", "")
+        if "application/json" in ctype:
+            raw = await request.json()
+            form_str = {str(k): str(v) for k, v in (raw.items() if isinstance(raw, dict) else [])}
+        else:
+            form_data = dict(await request.form())
+            form_str = {k: str(v) for k, v in form_data.items()}
+        try:
+            tokens = active_oauth.exchange_token(form_str)
+            return JSONResponse(tokens, headers={"Cache-Control": "no-store", "Pragma": "no-cache"})
+        except OAuthError as exc:
+            return JSONResponse({"error": exc.error, "error_description": exc.description}, status_code=exc.status_code)
+
+    class _MCPASGIApp:
+        async def __call__(self, scope, receive, send):
+            request = Request(scope, receive=receive)
+            tenant_id = "default"
+            if active_oauth is not None:
+                auth_header = request.headers.get("authorization", "")
+                www_auth = f'Bearer resource_metadata="{pub_url}/.well-known/oauth-protected-resource"'
+                if not auth_header.startswith("Bearer "):
+                    resp = JSONResponse(
+                        {"error": "Unauthorized"},
+                        status_code=401,
+                        headers={"WWW-Authenticate": www_auth},
+                    )
+                    await resp(scope, receive, send)
+                    return
+                raw_token = auth_header[7:].strip()
+                try:
+                    if isinstance(active_oauth, BuiltinOAuth21Server):
+                        principal = active_oauth.verify_bearer_token(raw_token)
+                    else:
+                        principal = await active_oauth.verify_bearer_token(raw_token)
+                    tenant_id = principal.subject
+                except OAuthError as exc:
+                    resp = JSONResponse(
+                        {"error": exc.error, "error_description": exc.description},
+                        status_code=401,
+                        headers={"WWW-Authenticate": www_auth},
+                    )
+                    await resp(scope, receive, send)
+                    return
+            elif expected_token:
+                auth_header = request.headers.get("authorization", "")
+                if auth_header != f"Bearer {expected_token}":
+                    resp = JSONResponse({"error": "Unauthorized"}, status_code=401)
+                    await resp(scope, receive, send)
+                    return
+
+            tok = current_tenant_var.set(tenant_id)
+            try:
+                await session_manager.handle_request(scope, receive, send)
+            finally:
+                current_tenant_var.reset(tok)
 
     @asynccontextmanager
     async def lifespan(_app):
-        await gw_default.refresh_servers()
+        if active_oauth is None:
+            await _get_tenant_gateway("default")
         async with session_manager.run():
             yield
+        tenant_gateways.clear()
 
-    app = Starlette(
-        routes=[
-            Route("/healthz", healthz, methods=["GET"]),
-            Route("/mcp", mcp_endpoint, methods=["GET", "POST", "DELETE"]),
-        ],
-        lifespan=lifespan,
-    )
+    routes = [
+        Route("/healthz", healthz, methods=["GET"]),
+        Route("/privacy", privacy_page, methods=["GET"]),
+        Route("/terms", terms_page, methods=["GET"]),
+        Route("/support", support_page, methods=["GET"]),
+        Route("/.well-known/oauth-protected-resource", oauth_protected_resource, methods=["GET"]),
+        Route("/.well-known/oauth-protected-resource/mcp", oauth_protected_resource, methods=["GET"]),
+        Route("/.well-known/oauth-authorization-server", oauth_authorization_server, methods=["GET"]),
+        Route("/oauth/register", oauth_register, methods=["POST"]),
+        Route("/oauth/authorize", oauth_authorize, methods=["GET", "POST"]),
+        Route("/oauth/token", oauth_token, methods=["POST"]),
+        Route("/mcp", _MCPASGIApp(), methods=["GET", "POST", "DELETE"]),
+    ]
+    app = Starlette(routes=routes, lifespan=lifespan)
     return app
 
 
@@ -1168,6 +1509,8 @@ def main() -> None:
     p_http.add_argument("--port", type=int, default=8080)
     p_http.add_argument("--state-dir", type=Path, default=Path("./data"))
     p_http.add_argument("--allowed-hosts", default="", help="Comma-separated outbound host allowlist.")
+    p_http.add_argument("--public-base-url", default=None, help="Public HTTPS base URL for OAuth metadata.")
+    p_http.add_argument("--oauth-mode", default=None, choices=["none", "builtin", "external"], help="OAuth 2.1 auth mode.")
 
     args = parser.parse_args()
     allow = {h.strip() for h in args.allowed_hosts.split(",") if h.strip()} or None
@@ -1177,7 +1520,13 @@ def main() -> None:
     elif args.cmd == "serve-http":
         import uvicorn
 
-        app = create_http_app(profile=args.profile, state_dir=args.state_dir, allowed_hosts=allow)
+        app = create_http_app(
+            profile=args.profile,
+            state_dir=args.state_dir,
+            allowed_hosts=allow,
+            public_base_url=args.public_base_url,
+            oauth_mode=args.oauth_mode,
+        )
         uvicorn.run(app, host=args.host, port=args.port)
 
 

@@ -10,16 +10,18 @@ However, **OpenAI ChatGPT App / MCP Store review itself still requires submittin
 - [x] **Unified & namespaced routing**: route read-only and read/write tools via `call_tool` or direct `<prefix>__<tool>` / `custom__<name>` calls.
 - [x] **SSRF protection (`store` profile)**: blocks `http://`, loopback, private RFC1918, link-local / cloud metadata (`169.254.169.254`), multicast, reserved, unspecified IPs, userinfo, and fragments. Supports optional `--allowed-hosts` allowlist.
 - [x] **Safe custom tools (`store` profile)**: declarative `{{var}}` `template` handler (no `exec`/`eval`) and SSRF-protected HTTPS `webhook` handler.
-- [x] **Per-tenant isolated storage**: each tenant ID maps to a separate mode-`0600` config file inside a mode-`0700` directory.
+- [x] **OAuth 2.1 / PKCE (`S256`) + RFC 9728 / RFC 8414 / RFC 7591**: `oauth_pkce.py` wired into `create_http_app` (`--oauth-mode builtin` or `external` JWKS/introspection), `WWW-Authenticate: Bearer resource_metadata=...` on 401, issuer + resource/audience binding, and verified `sub` mapped directly to isolated per-tenant HTTP `/mcp` runtimes.
+- [x] **Per-tenant isolated storage**: each verified tenant subject maps to a separate mode-`0600` config file inside a mode-`0700` directory.
 - [x] **Accurate MCP tool annotations**: `readOnlyHint`, `destructiveHint`, `idempotentHint`, and `openWorldHint` accurately reflect each tool's real side effects (`call_tool` is NOT falsely marked read-only).
+- [x] **Built-in legal & support pages**: `GET /privacy`, `GET /terms`, and `GET /support` served directly by the gateway with configurable publisher identity and support email.
+- [x] **Synthetic downstream review server**: `synthetic_downstream_server.py` (optional `docker compose --profile review-demo up`) providing zero-PII synthetic catalog and note tools for OpenAI reviewers.
+- [x] **Operator tooling (zero secrets in git)**: `deploy/provision_reviewer.py` (PBKDF2-SHA256 user store generator), `deploy/nginx-meta-mcp.conf`, and `scripts/render_plugin_manifest.py` (generates validated `plugin.json` once a real HTTPS domain is live).
 - [x] **Self-host packaging**: `Dockerfile`, `docker-compose.yml`, `/healthz` endpoint, and optional bearer token gate (`MCP_GATEWAY_AUTH_TOKEN`).
 
-## Required External / Operator Gates Before Submission
-- [ ] **Live HTTPS `/mcp` endpoint**: deploy `store` profile behind verified TLS (e.g., Caddy, Nginx, Cloudflare Tunnel, Fly.io, or Kubernetes Ingress). Do not invent URLs in `openai-plugin.template.json`.
-- [ ] **OAuth 2.1 / PKCE per-user auth**: wire a verified authorization server (issuer, audience/resource binding, token introspection/JWKS validation, and authenticated subject mapped to `tenant_id`).
-- [ ] **Verified publisher metadata**: replace placeholders with real domain, privacy policy URL, terms of service URL, support contact email/URL, homepage URL, and app icon.
-- [ ] **Reviewer test instructions & demo access**: supply a synthetic downstream HTTPS MCP endpoint and isolated reviewer account credentials via the OpenAI developer submission portal (never commit credentials to git).
-- [ ] **Final manifest validation & ZIP**: rename `openai-plugin.template.json` to `plugin.json` only after populating real URLs, validate against the official OpenAI schema, and run live ChatGPT integration checks.
+## Remaining Operator Actions (External / Live Infrastructure)
+- [ ] **Push branch to GitHub**: apply the patch and push `experiments/meta-mcp-gateway-v1` from `geth`.
+- [ ] **Deploy live HTTPS `/mcp` endpoint**: start `meta-gateway serve-http --profile store --oauth-mode builtin --public-base-url https://<your-host>` (plus optional `synthetic-downstream-mcp`) behind TLS on `geth` using `deploy/nginx-meta-mcp.conf`.
+- [ ] **Provision reviewer account & render `plugin.json`**: run `deploy/provision_reviewer.py` outside git to generate an isolated reviewer login, run `scripts/render_plugin_manifest.py --base-url https://<your-host>`, and submit the reviewer credentials + synthetic downstream URL in the OpenAI developer portal.
 
 ## Optional Managed Hosting Note
 While free self-hosting is the default, the maintainer may optionally offer a managed hosted instance paid via cryptocurrency fee. Any billing/payment flow is kept **completely decoupled** from this MCP gateway codebase and the OpenAI Store review endpoint (no crypto billing tools or wallet addresses exist inside MCP tool calls).
